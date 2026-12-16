@@ -99,9 +99,10 @@ If no profile fits, an inline proxy still works:
 
 ## When a call says "blocked"
 
-The page tried to reach a local or private address (directly, by redirect, or from page script), or
-a URL with a scheme other than http(s). The browser was cleared to `about:blank`. Don't retry the
-same URL; tell the user which address was blocked if the task needs it.
+The page tried to reach a local or private address (directly, by redirect, or from page script), a
+name that does not resolve, or a URL with a scheme other than http(s). The connection was refused
+before anything was sent. Don't retry the same URL; tell the user which address was blocked if the
+task needs it.
 
 ## What NOT to do
 

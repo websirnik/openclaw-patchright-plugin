@@ -4,9 +4,8 @@ import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { chromium } from "patchright";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { mkdir, readFile, realpath, stat } from "node:fs/promises";
-import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { checkProxyServer, checkRemoteUrl, parseUpstream, startEgressProxy, } from "./egress.js";
 import { fileURLToPath } from "node:url";
 /**
  * Patchright stealth browser plugin — per-agent, per-session isolated browsers.
@@ -84,148 +83,14 @@ function profileDirFor(name) {
 // ----- network and file access policy -----
 /** Workspace files are served to Chrome from this virtual origin, so Chrome itself never opens file:// URLs. */
 export const WORKSPACE_ORIGIN = "http://workspace.patchright.invalid";
+export { checkProxyServer, checkRemoteUrl, isBlockedAddress } from "./egress.js";
 const NETWORK_HINT = " (stealth browsers only load public http(s) addresses and files from your own workspace; an operator can " +
     "allow local services with the plugin's allowedPrivateHosts or allowPrivateNetwork config)";
-const BLOCKED_NETS = new BlockList();
-for (const [net, prefix] of [
-    ["0.0.0.0", 8],
-    ["10.0.0.0", 8],
-    ["100.64.0.0", 10],
-    ["127.0.0.0", 8],
-    ["169.254.0.0", 16],
-    ["172.16.0.0", 12],
-    ["192.0.0.0", 24],
-    ["192.0.2.0", 24],
-    ["192.168.0.0", 16],
-    ["198.18.0.0", 15],
-    ["198.51.100.0", 24],
-    ["203.0.113.0", 24],
-    ["224.0.0.0", 4],
-    ["240.0.0.0", 4],
-]) {
-    BLOCKED_NETS.addSubnet(net, prefix, "ipv4");
-}
-for (const [net, prefix] of [
-    ["::", 96], // unspecified, loopback, IPv4-compatible
-    ["64:ff9b:1::", 48], // local-use NAT64
-    ["100::", 64], // discard
-    ["2001:db8::", 32], // documentation
-    ["fc00::", 7], // unique local
-    ["fe80::", 10], // link-local
-    ["fec0::", 10], // site-local (deprecated)
-    ["ff00::", 8], // multicast
-]) {
-    BLOCKED_NETS.addSubnet(net, prefix, "ipv6");
-}
-function ipv6Groups(address) {
-    let a = address.toLowerCase();
-    const dotted = a.match(/^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-    if (dotted) {
-        const [b0, b1, b2, b3] = dotted.slice(2).map(Number);
-        a = `${dotted[1]}${((b0 << 8) | b1).toString(16)}:${((b2 << 8) | b3).toString(16)}`;
-    }
-    const halves = a.split("::");
-    if (halves.length > 2)
-        return null;
-    const head = halves[0] ? halves[0].split(":") : [];
-    const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
-    const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
-    if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g)))
-        return null;
-    return groups.map((g) => parseInt(g, 16));
-}
-const v4From = (hi, lo) => [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
-/** True for loopback, private, link-local, CGNAT, multicast, reserved and other non-public addresses. */
-export function isBlockedAddress(address) {
-    const ip = address.replace(/^\[|\]$/g, "").split("%")[0];
-    const family = isIP(ip);
-    if (family === 4)
-        return BLOCKED_NETS.check(ip, "ipv4");
-    if (family !== 6)
-        return false;
-    if (BLOCKED_NETS.check(ip, "ipv6"))
-        return true; // also covers IPv4-mapped ::ffff:a.b.c.d
-    const g = ipv6Groups(ip);
-    if (!g)
-        return true;
-    if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) {
-        return BLOCKED_NETS.check(v4From(g[6], g[7]), "ipv4"); // NAT64 well-known prefix
-    }
-    if (g[0] === 0x2002)
-        return BLOCKED_NETS.check(v4From(g[1], g[2]), "ipv4"); // 6to4
-    return false;
-}
 export function netSettingsFrom(config) {
     return {
         allowPrivate: config?.allowPrivateNetwork === true,
         allowHosts: (config?.allowedPrivateHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
     };
-}
-const DNS_TTL_MS = 30_000;
-const dnsCache = new Map();
-function resolveHost(host) {
-    const hit = dnsCache.get(host);
-    if (hit && Date.now() - hit.at < DNS_TTL_MS)
-        return hit.addresses;
-    const addresses = lookup(host, { all: true, verbatim: true }).then((list) => list.map((a) => a.address));
-    const entry = { at: Date.now(), addresses };
-    dnsCache.set(host, entry);
-    if (dnsCache.size > 1000)
-        dnsCache.delete(dnsCache.keys().next().value);
-    addresses.catch(() => {
-        if (dnsCache.get(host) === entry)
-            dnsCache.delete(host);
-    });
-    return addresses;
-}
-/**
- * Why Chrome may not load this URL, or null when it may. By default only http(s) to public
- * addresses passes: hostnames are resolved and every address they map to is checked.
- */
-export async function checkRemoteUrl(raw, net) {
-    let u;
-    try {
-        u = new URL(raw);
-    }
-    catch {
-        return "not a valid URL";
-    }
-    if (u.protocol !== "http:" && u.protocol !== "https:")
-        return `${u.protocol} URLs are not allowed`;
-    if (net.allowPrivate)
-        return null;
-    const hostname = u.hostname.toLowerCase().replace(/\.$/, "");
-    const port = u.port || (u.protocol === "https:" ? "443" : "80");
-    if (net.allowHosts.includes(hostname) || net.allowHosts.includes(`${hostname}:${port}`))
-        return null;
-    if (hostname === "localhost" || hostname.endsWith(".localhost"))
-        return `${hostname} is a loopback host`;
-    const bare = hostname.replace(/^\[|\]$/g, "");
-    if (isIP(bare.split("%")[0]))
-        return isBlockedAddress(bare) ? `${bare} is a local or private address` : null;
-    let addresses;
-    try {
-        addresses = await resolveHost(bare);
-    }
-    catch {
-        return null; // unresolvable here: Chrome (or its proxy) fails or resolves it on its own
-    }
-    const bad = addresses.find((a) => isBlockedAddress(a));
-    return bad ? `${hostname} resolves to local or private address ${bad}` : null;
-}
-/** A model-supplied inline proxy must not point at a local or private address (use a configured proxyProfile). */
-export async function checkProxyServer(server, net) {
-    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(server) ? server : `http://${server}`;
-    let u;
-    try {
-        u = new URL(withScheme);
-    }
-    catch {
-        return "not a valid proxy URL";
-    }
-    if (!u.hostname)
-        return "proxy URL has no host";
-    return checkRemoteUrl(`http://${u.hostname}${u.port ? `:${u.port}` : ""}/`, net);
 }
 /**
  * Map a model-supplied URL to what Chrome may load: http(s) to allowed addresses as-is, a file:// URL
@@ -355,6 +220,37 @@ export function checkChromeArgs(args) {
 }
 const sessions = new Map(); // keyed by profile name
 const launching = new Map(); // in-flight launches, so parallel calls share one
+/** Chrome resolves no names itself; the egress proxy resolves and checks every destination. */
+const EGRESS_CHROME_ARGS = ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"];
+/**
+ * WebRTC sends STUN over UDP straight from Chrome, past any proxy (to any address, and revealing the
+ * host's real IP). The profile preference below limits WebRTC to proxied TCP, so it goes through the
+ * egress proxy like everything else. Chrome has no working command-line switch for it, so it is
+ * written into the profile's Preferences before every launch.
+ */
+export async function applyProfilePolicy(profileDir) {
+    const dir = join(profileDir, "Default");
+    const file = join(dir, "Preferences");
+    await mkdir(dir, { recursive: true });
+    let prefs = {};
+    try {
+        const parsed = JSON.parse(await readFile(file, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            prefs = parsed;
+    }
+    catch {
+        // Missing or unreadable: Chrome would start from empty preferences as well.
+    }
+    const webrtc = prefs.webrtc && typeof prefs.webrtc === "object" ? prefs.webrtc : {};
+    if (webrtc.ip_handling_policy === "disable_non_proxied_udp")
+        return;
+    prefs.webrtc = { ...webrtc, ip_handling_policy: "disable_non_proxied_udp" };
+    const tmp = `${file}.patchright-${process.pid}`;
+    await writeFile(tmp, JSON.stringify(prefs));
+    await rename(tmp, file);
+}
+const MAX_BLOCK_NOTES = 50;
+const BLOCK_NOTE_TTL_MS = 60_000;
 // ----- request and navigation guards -----
 function isMainFrameNavigation(req) {
     try {
@@ -364,28 +260,16 @@ function isMainFrameNavigation(req) {
         return false; // service-worker requests have no frame
     }
 }
-async function handleRoute(sess, route) {
-    const req = route.request();
-    const url = req.url();
+/** Requests to the virtual workspace origin are answered from the agent's workspace. */
+async function serveWorkspaceFile(sess, route) {
     try {
-        if (url.startsWith(`${WORKSPACE_ORIGIN}/`)) {
-            const file = await workspaceFileFor(url, sess.workspaceRoot);
-            if (!file) {
-                await route.fulfill({ status: 404, contentType: "text/plain; charset=utf-8", body: "Not found in the agent workspace" });
-                return;
-            }
-            const contentType = CONTENT_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream";
-            await route.fulfill({ status: 200, contentType, body: await readFile(file) });
+        const file = await workspaceFileFor(route.request().url(), sess.workspaceRoot);
+        if (!file) {
+            await route.fulfill({ status: 404, contentType: "text/plain; charset=utf-8", body: "Not found in the agent workspace" });
             return;
         }
-        const reason = await checkRemoteUrl(url, sess.net);
-        if (reason) {
-            if (isMainFrameNavigation(req))
-                sess.blocked ??= `blocked ${url}: ${reason}`;
-            await route.abort("blockedbyclient");
-            return;
-        }
-        await route.continue();
+        const contentType = CONTENT_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream";
+        await route.fulfill({ status: 200, contentType, body: await readFile(file) });
     }
     catch {
         // The page or browser closed while the request was pending.
@@ -401,31 +285,42 @@ async function clearPage(sess, page, message) {
     if (page && !page.isClosed())
         await page.goto("about:blank").catch(() => { });
 }
+/** Frames may only commit http(s), about:, data:, blob: or Chrome's own error page. */
 async function checkFrameUrl(sess, page, url) {
-    if (!url || /^(about|data|blob|chrome-error):/i.test(url) || url.startsWith(`${WORKSPACE_ORIGIN}/`))
+    if (!url || /^(https?|about|data|blob|chrome-error):/i.test(url))
         return;
-    const reason = /^https?:/i.test(url) ? await checkRemoteUrl(url, sess.net) : `${url.split(":")[0]}: pages are not allowed`;
-    if (reason)
-        await clearPage(sess, page, `blocked ${url}: ${reason}`);
-}
-async function checkRedirect(sess, req) {
-    const url = req.url();
-    const reason = await checkRemoteUrl(url, sess.net);
-    if (!reason)
-        return;
-    let page;
-    try {
-        page = req.frame().page();
-    }
-    catch {
-        page = undefined;
-    }
-    await clearPage(sess, page, `blocked redirect to ${url}: ${reason}`);
+    await clearPage(sess, page, `blocked ${url}: ${url.split(":")[0]}: pages are not allowed`);
 }
 function watchPage(sess, page) {
     page.on("framenavigated", (frame) => track(sess, checkFrameUrl(sess, page, frame.url())));
 }
-/** Wait for pending address checks; throw (once) if a navigation or redirect was blocked. */
+function hostPort(url) {
+    try {
+        const u = new URL(url);
+        if (u.protocol !== "http:" && u.protocol !== "https:")
+            return null;
+        const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+        return { host, port: Number(u.port || (u.protocol === "https:" ? 443 : 80)) };
+    }
+    catch {
+        return null;
+    }
+}
+/** The newest proxy refusal since `since`, for `url`'s host and port when given. */
+function findBlock(sess, since, url) {
+    const target = url === undefined ? undefined : hostPort(url);
+    if (url !== undefined && !target)
+        return undefined;
+    for (let i = sess.blocks.length - 1; i >= 0; i--) {
+        const b = sess.blocks[i];
+        if (b.at < since)
+            break;
+        if (!target || (b.host === target.host && b.port === target.port))
+            return b;
+    }
+    return undefined;
+}
+/** Wait for pending page clean-ups; throw (once) if a navigation was blocked. */
 async function settle(sess) {
     while (sess.pending.size)
         await Promise.allSettled([...sess.pending]);
@@ -438,16 +333,29 @@ async function settle(sess) {
 async function launchSession(ref, opts) {
     const profileDir = profileDirFor(ref.name);
     await mkdir(profileDir, { recursive: true });
-    // Base: Patchright's recommended config (real Chrome, headful, no viewport, default UA).
+    await applyProfilePolicy(profileDir);
+    const args = [...EGRESS_CHROME_ARGS, ...checkChromeArgs(opts?.args)];
+    // A configured proxyProfile is trusted; an inline proxy must pass the address policy on every connection.
+    const upstream = opts?.proxy ? parseUpstream(opts.proxy, !opts.proxyProfile) : undefined;
+    const blocks = [];
+    const egress = await startEgressProxy({
+        net: ref.net,
+        upstream,
+        onBlock: (b) => {
+            blocks.push({ at: Date.now(), ...b });
+            if (blocks.length > MAX_BLOCK_NOTES)
+                blocks.shift();
+        },
+    });
+    // Base: Patchright's recommended config (real Chrome, headful, no viewport, default UA). The egress
+    // proxy is Chrome's only route out; Patchright adds <-loopback> so loopback is proxied as well.
     const launchOptions = {
         channel: CHANNEL,
         headless: opts?.headless ?? HEADLESS,
         viewport: null,
+        proxy: { server: egress.url },
+        args,
     };
-    if (opts?.proxy)
-        launchOptions.proxy = opts.proxy;
-    if (opts?.args?.length)
-        launchOptions.args = checkChromeArgs(opts.args);
     if (opts?.locale)
         launchOptions.locale = opts.locale;
     if (opts?.timezoneId)
@@ -460,7 +368,14 @@ async function launchSession(ref, opts) {
         launchOptions.ignoreHTTPSErrors = true;
     const workspaceDir = ref.owner.workspaceDir;
     const workspaceRoot = workspaceDir ? await realpath(workspaceDir).catch(() => resolve(workspaceDir)) : undefined;
-    const context = await chromium.launchPersistentContext(profileDir, launchOptions);
+    let context;
+    try {
+        context = await chromium.launchPersistentContext(profileDir, launchOptions);
+    }
+    catch (err) {
+        await egress.close();
+        throw err;
+    }
     const sess = {
         agentId: ref.owner.agentId,
         session: ref.session,
@@ -475,21 +390,38 @@ async function launchSession(ref, opts) {
         },
         net: ref.net,
         workspaceRoot,
+        egress,
+        blocks,
         pending: new Set(),
     };
-    // Every http(s) request from every page/popup goes through the address check; workspace files are
-    // served from the virtual workspace origin. Redirect hops are not routed by Playwright, so they and
-    // committed frame URLs are checked after the fact: the page is cleared and the next call reports it.
+    context.on("close", () => {
+        void egress.close();
+        if (sessions.get(ref.name) === sess)
+            sessions.delete(ref.name);
+    });
     try {
-        await context.route("**/*", (route) => handleRoute(sess, route));
+        await context.route((url) => url.href.startsWith(`${WORKSPACE_ORIGIN}/`), (route) => serveWorkspaceFile(sess, route));
     }
     catch (err) {
         await closeContext(context);
+        await egress.close();
         throw err;
     }
-    context.on("request", (req) => {
-        if (req.redirectedFrom())
-            track(sess, checkRedirect(sess, req));
+    // The proxy refuses blocked destinations before any byte is sent; these listeners only turn a refused
+    // main-frame navigation (link, redirect, script) into a readable error for the next tool call.
+    context.on("requestfailed", (req) => {
+        if (!isMainFrameNavigation(req))
+            return;
+        const b = findBlock(sess, Date.now() - BLOCK_NOTE_TTL_MS, req.url());
+        if (b)
+            sess.blocked ??= `blocked ${req.url()}: ${b.reason}`;
+    });
+    context.on("response", (resp) => {
+        if (resp.status() !== 403 || !isMainFrameNavigation(resp.request()))
+            return;
+        const b = findBlock(sess, Date.now() - BLOCK_NOTE_TTL_MS, resp.url());
+        if (b)
+            sess.blocked ??= `blocked ${resp.url()}: ${b.reason}`;
     });
     for (const p of context.pages())
         watchPage(sess, p);
@@ -497,10 +429,6 @@ async function launchSession(ref, opts) {
     context.on("page", (p) => {
         watchPage(sess, p);
         sess.page = p;
-    });
-    context.on("close", () => {
-        if (sessions.get(ref.name) === sess)
-            sessions.delete(ref.name);
     });
     sessions.set(ref.name, sess);
     return sess;
@@ -553,6 +481,7 @@ export async function closeAllSessions() {
     const all = [...sessions.values()];
     sessions.clear();
     await Promise.allSettled(all.map((s) => closeContext(s.context)));
+    await Promise.allSettled(all.map((s) => s.egress.close()));
 }
 // ----- helpers -----
 function clamp(text, max) {
@@ -822,12 +751,17 @@ const toolDefs = [
         run: async ({ url, waitUntil, timeoutMs }, { ref, signal }) => {
             const { page, sess } = await abortable(signal, activePage(ref));
             const target = await resolveNavigationTarget(url, sess.workspaceRoot, sess.net);
+            const started = Date.now();
             let resp;
             try {
                 resp = await abortable(signal, page.goto(target, { waitUntil: waitUntil ?? "domcontentloaded", timeout: boundedMs(timeoutMs, 30000) }));
             }
             catch (err) {
                 await settle(sess); // a blocked redirect explains the failure better than "navigation interrupted"
+                const b = findBlock(sess, started, target) ??
+                    (/ERR_TUNNEL_CONNECTION_FAILED/.test(String(err)) ? findBlock(sess, started) : undefined);
+                if (b)
+                    throw new Error(`blocked ${b.host}:${b.port}: ${b.reason}${NETWORK_HINT}`);
                 throw err;
             }
             await settle(sess);

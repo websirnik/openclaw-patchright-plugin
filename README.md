@@ -61,32 +61,46 @@ shutdown), so no orphaned Chrome keeps a profile locked.
 
 ## Network and file access
 
-Stealth browsers load public websites and the calling agent's own workspace files, nothing else:
+Stealth browsers load public websites and the calling agent's own workspace files, nothing else.
+
+**How it is enforced.** Each browser gets its own egress proxy, a small HTTP proxy that runs inside
+the gateway on a random loopback port. Chrome's only network route is that proxy; Patchright also
+sends loopback traffic through it. For every connection the proxy resolves the destination itself,
+checks every address, and then connects to an address it checked. A DNS answer that changes later
+(DNS rebinding) cannot redirect an approved connection, and a name that does not resolve is refused.
+A refused destination gets no bytes at all. This covers everything Chrome sends through a proxy:
+page loads, subresources, `fetch`/XHR, iframes, popups, redirects (each hop is a new connection),
+WebSockets, preconnects and service-worker requests.
 
 - **URLs:** only `http`/`https` (plus `about:blank`). `file:`, `chrome:`, `view-source:` and other
-  schemes are refused.
+  schemes are refused, and a frame that commits one is cleared.
 - **Addresses:** loopback, private (RFC 1918), link-local (including cloud metadata at
   `169.254.169.254`), CGNAT, multicast, reserved and IPv6 local ranges are blocked, in every spelling
   (`127.1`, `2130706433`, `[::ffff:127.0.0.1]`, NAT64/6to4 embeddings, hostnames that resolve to
-  them, `localhost`/`*.localhost`). This applies to every request a page makes, not only
-  `stealth_navigate`: subresources, `fetch`, iframes, popups and page-initiated navigations.
-- **Redirects:** Chrome follows redirects itself, so a redirect hop to a blocked address is detected
-  as it happens rather than prevented. The page is cleared to `about:blank` and the tool call fails
-  with the blocked URL; any result read during that call is discarded.
+  them, `localhost`/`*.localhost`). A name is refused if any of its addresses is blocked.
+- **WebRTC:** Chrome sends WebRTC's UDP traffic directly, past any proxy, so the plugin sets the
+  profile preference `webrtc.ip_handling_policy` to `disable_non_proxied_udp` before every launch.
+  WebRTC then only uses TCP relays through the egress proxy. This also stops WebRTC from revealing
+  the host's real IP address when a session uses a proxy.
+- **DNS:** Chrome is started with `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, so it
+  resolves no names itself.
 - **Workspace files:** `stealth_navigate { url: "file:///…/workspace/card.html" }` works when the file
   (after resolving symlinks) is inside the agent's workspace. Chrome never opens `file://` itself:
   the plugin serves the workspace from the virtual origin `http://workspace.patchright.invalid/`, so
   relative CSS, images and scripts load, and nothing outside the workspace is reachable.
 - **Chrome flags:** `stealth_open { args }` accepts only `--window-size`, `--window-position`,
   `--force-device-scale-factor`, `--lang`, `--start-maximized`, `--start-fullscreen`,
-  `--hide-scrollbars`, `--mute-audio`, `--force-dark-mode` and `--disable-notifications`.
-- **Inline proxies** (`stealth_open { proxy }`) may not point at a local or private address. A proxy
-  running on the gateway host goes in the plugin config as a `proxyProfile`.
+  `--hide-scrollbars`, `--mute-audio`, `--force-dark-mode` and `--disable-notifications`, so a model
+  cannot change the proxy or the resolver rules.
+- **Upstream proxies** (`stealth_open { proxy | proxyProfile }`) sit behind the egress proxy: the
+  destination is checked first, then the connection is tunnelled through the upstream by host name,
+  so the upstream resolves it as usual (for geo-targeting). Final resolution then happens at the
+  upstream; a proxy that runs on your own network must enforce its own address rules. An inline
+  proxy must itself be a public address unless the operator allowed it, on every connection.
 
 An operator can open specific local services, or the whole private network, in the plugin config
-(see below). WebSocket connections and requests made by service workers are not intercepted, and
-addresses are checked when a request is made, so DNS rebinding can still race the check. For hard
-isolation, also run Chrome behind an egress firewall or proxy.
+(see below). The rules apply to Chrome's network traffic; they do not sandbox Chrome itself, which
+runs as the gateway's user.
 
 ## Config (env vars)
 
@@ -125,12 +139,28 @@ config entry in `openclaw.json`, with the password in a gateway environment vari
 Agents then call `stealth_open { proxyProfile: "uk-resi", timezoneId: "Europe/London", locale: "en-GB" }`.
 Inline `proxy: { server, username, password }` still works.
 
+Supported upstream schemes are `http://`, `https://` and `socks5://` (`socks5h://`), each with optional
+username and password. The upstream's credentials stay in the gateway; Chrome only talks to the
+egress proxy. `bypass` (comma-separated `host`, `*.domain`, `.domain`, `host:port` or `<local>`) sends
+matching destinations direct instead of through the upstream, still under the address rules.
+
 ## Limits
 
 - Every wait/timeout a model can request is capped at 120 s; tool calls honour the run's abort signal.
 - Page-derived results (`navigate`, `content`, `evaluate`, `cookies_get`, `status`) are marked as network
   content, like the native browser tool, so the host treats them as untrusted.
 - Every tool declares an `outputSchema`, so Code Mode and Tool Search know result shapes up front.
+
+## Upgrading from 0.4.3
+
+0.4.4 moves enforcement of the network rules from request interception to the per-browser egress
+proxy described above, and limits WebRTC to proxied TCP. What changes in practice:
+
+- A name that does not resolve from the gateway is refused, instead of being left to Chrome.
+- A redirect to a blocked address fails before it is sent; the error names the blocked address.
+- WebSockets, service workers and WebRTC are covered.
+- `socks5://` proxies with a username and password now work (Chrome alone cannot authenticate to SOCKS).
+- Existing profiles get the WebRTC preference on their next launch. Restart the gateway after updating.
 
 ## Upgrading from 0.4.2
 

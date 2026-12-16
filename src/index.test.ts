@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import entry, {
   WORKSPACE_ORIGIN,
+  applyProfilePolicy,
   checkChromeArgs,
   checkProxyServer,
   checkRemoteUrl,
@@ -15,7 +16,7 @@ import entry, {
   toEvaluationSource,
   workspaceFileFor,
 } from "./index.js";
-import { realpath, writeFile } from "node:fs/promises";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import { getToolPluginMetadata } from "openclaw/plugin-sdk/tool-plugin";
 
 const TOOL_NAMES = [
@@ -286,5 +287,25 @@ describe("checkChromeArgs", () => {
     ]) {
       expect(() => checkChromeArgs([arg]), arg).toThrow();
     }
+  });
+});
+
+describe("applyProfilePolicy", () => {
+  it("limits WebRTC to proxied TCP and keeps the profile's other preferences", async () => {
+    const profile = await mkdtemp(join(tmpdir(), "profile-"));
+    await applyProfilePolicy(profile);
+    const fresh = JSON.parse(await readFile(join(profile, "Default", "Preferences"), "utf8"));
+    expect(fresh.webrtc).toEqual({ ip_handling_policy: "disable_non_proxied_udp" });
+
+    await writeFile(
+      join(profile, "Default", "Preferences"),
+      JSON.stringify({ intl: { accept_languages: "en-GB" }, webrtc: { ip_handling_policy: "default", other: 1 } }),
+    );
+    await applyProfilePolicy(profile);
+    const merged = JSON.parse(await readFile(join(profile, "Default", "Preferences"), "utf8"));
+    expect(merged).toEqual({
+      intl: { accept_languages: "en-GB" },
+      webrtc: { ip_handling_policy: "disable_non_proxied_udp", other: 1 },
+    });
   });
 });

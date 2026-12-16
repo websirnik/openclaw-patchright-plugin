@@ -1,4 +1,5 @@
 import { Type, type Static } from "typebox";
+import { type NetSettings } from "./egress.js";
 declare const configSchema: Type.TObject<{
     proxies: Type.TOptional<Type.TRecord<"^.*$", Type.TObject<{
         server: Type.TString;
@@ -14,10 +15,6 @@ type Owner = {
     agentId: string;
     workspaceDir?: string;
 };
-type NetSettings = {
-    allowPrivate: boolean;
-    allowHosts: readonly string[];
-};
 /**
  * Resolve the profile name for (agentId, session). Names that already start with the
  * agent id ("buyer", "buyer-checkout") are kept as-is so existing profiles keep working;
@@ -29,16 +26,8 @@ type NetSettings = {
 export declare function resolveSessionName(agentId: string, session: string | undefined, agentIds?: readonly string[]): string;
 /** Workspace files are served to Chrome from this virtual origin, so Chrome itself never opens file:// URLs. */
 export declare const WORKSPACE_ORIGIN = "http://workspace.patchright.invalid";
-/** True for loopback, private, link-local, CGNAT, multicast, reserved and other non-public addresses. */
-export declare function isBlockedAddress(address: string): boolean;
+export { checkProxyServer, checkRemoteUrl, isBlockedAddress } from "./egress.js";
 export declare function netSettingsFrom(config: PluginConfig | undefined): NetSettings;
-/**
- * Why Chrome may not load this URL, or null when it may. By default only http(s) to public
- * addresses passes: hostnames are resolved and every address they map to is checked.
- */
-export declare function checkRemoteUrl(raw: string, net: NetSettings): Promise<string | null>;
-/** A model-supplied inline proxy must not point at a local or private address (use a configured proxyProfile). */
-export declare function checkProxyServer(server: string, net: NetSettings): Promise<string | null>;
 /**
  * Map a model-supplied URL to what Chrome may load: http(s) to allowed addresses as-is, a file:// URL
  * inside the agent's workspace via the virtual workspace origin, or about:blank. Anything else is refused.
@@ -49,6 +38,13 @@ export declare function workspaceFileFor(url: string, workspaceRoot: string | un
 export declare const ALLOWED_CHROME_ARGS: string[];
 /** Chrome flags from the model are limited to a small display-only allowlist. */
 export declare function checkChromeArgs(args: readonly string[] | undefined): string[];
+/**
+ * WebRTC sends STUN over UDP straight from Chrome, past any proxy (to any address, and revealing the
+ * host's real IP). The profile preference below limits WebRTC to proxied TCP, so it goes through the
+ * egress proxy like everything else. Chrome has no working command-line switch for it, so it is
+ * written into the profile's Preferences before every launch.
+ */
+export declare function applyProfilePolicy(profileDir: string): Promise<void>;
 /** Close every browser this plugin launched (plugin dispose / gateway shutdown). */
 export declare function closeAllSessions(): Promise<void>;
 /**
