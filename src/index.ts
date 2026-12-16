@@ -1043,8 +1043,11 @@ const toolDefs = [
     network: true,
     run: async ({ expression, mainWorld }, { ref, signal }) => {
       const { page } = await abortable(signal, activePage(ref));
-      // patchright: evaluate(pageFunction, arg, options, isolatedContext = true)
-      const result = await abortable(signal, page.evaluate(toEvaluationSource(expression), undefined, undefined, !mainWorld));
+      // patchright >= 1.66: evaluate(pageFunction, arg, { isolatedContext = true })
+      const result = await abortable(
+        signal,
+        page.evaluate(toEvaluationSource(expression), undefined, { isolatedContext: !mainWorld }),
+      );
       return { session: ref.session, result: result ?? null };
     },
   }),

@@ -132,6 +132,11 @@ Inline `proxy: { server, username, password }` still works.
   content, like the native browser tool, so the host treats them as untrusted.
 - Every tool declares an `outputSchema`, so Code Mode and Tool Search know result shapes up front.
 
+## Upgrading from 0.4.2
+
+0.4.3 moves to Patchright 1.66 (Playwright 1.66, tested against Google Chrome 159). Tools and config are
+unchanged. Restart the gateway after updating so the new Patchright is loaded.
+
 ## Upgrading from 0.4.1
 
 0.4.2 enforces the network and file rules above. Agents that opened `file://` pages outside their

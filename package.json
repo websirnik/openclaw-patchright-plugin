@@ -1,6 +1,6 @@
 {
   "name": "@websirnik/patchright-stealth-browser",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "OpenClaw plugin: interactive stealth browser via Patchright (real Chrome, per-session isolation) for bot-detected sites.",
   "type": "module",
   "license": "MIT",
@@ -39,8 +39,8 @@
     "openclaw": ">=2026.11.5"
   },
   "dependencies": {
-    "patchright": "^1.64.3",
-    "typebox": "^1.4.7"
+    "patchright": "^1.66.0",
+    "typebox": "^1.4.9"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",
