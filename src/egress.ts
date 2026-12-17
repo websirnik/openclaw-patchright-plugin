@@ -9,11 +9,13 @@
  * and service-worker traffic. When the session has its own upstream proxy (a residential proxy,
  * say), the policy is applied here first and the connection is then tunnelled through it to the
  * checked address, so the upstream never resolves a name. Only upstreams the operator lists in
- * remoteDnsProxies receive the hostname instead (for DNS answers that match the proxy's exit).
+ * remoteDnsProxies receive the hostname instead. Names for proxied connections are resolved with
+ * DNS-over-HTTPS through the same upstream, so lookups leave from the proxy's exit, not the gateway.
  */
 import { Agent, createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { BlockList, connect as netConnect, isIP, type Socket } from "node:net";
 import { connect as tlsConnect } from "node:tls";
+import { connect as http2Connect, type ClientHttp2Session } from "node:http2";
 import { lookup } from "node:dns/promises";
 import type { Duplex } from "node:stream";
 
@@ -22,6 +24,8 @@ export type NetSettings = {
   allowHosts: readonly string[];
   /** Upstream proxies ("host" or "host:port") that may resolve destination names themselves. */
   remoteDnsProxies?: readonly string[];
+  /** Resolve names for proxied connections with DNS-over-HTTPS through the upstream (default true). */
+  dnsOverProxy?: boolean;
 };
 export type Resolver = (host: string) => Promise<string[]>;
 export type Dialer = (address: string, port: number) => Promise<Socket>;
@@ -161,8 +165,10 @@ export async function checkDestination(
   } else {
     try {
       addresses = await resolver(bare);
-    } catch {
-      return { ok: false, reason: `${bare} could not be resolved` };
+    } catch (err) {
+      if (err instanceof BlockedDestination) throw err; // e.g. the upstream that carries DNS is itself refused
+      const detail = err instanceof ResolverError ? ` (${err.message})` : "";
+      return { ok: false, reason: `${bare} could not be resolved${detail}` };
     }
     if (!addresses.length) return { ok: false, reason: `${bare} could not be resolved` };
   }
@@ -337,7 +343,21 @@ class Reader {
     this.sock.off("error", this.onError);
     this.sock.pause();
     if (this.buf.length) this.sock.unshift(this.buf);
+    resumeOnRead(this.sock);
   }
+}
+
+/**
+ * A paused stream stays paused when a "data" listener is added (an http.Agent request, a TLS or
+ * HTTP/2 wrapper). Resume it once the next consumer attaches; pipe() resumes on its own anyway.
+ */
+function resumeOnRead(sock: Duplex): void {
+  const onListener = (event: string | symbol) => {
+    if (event !== "data") return;
+    sock.off("newListener", onListener);
+    process.nextTick(() => sock.resume());
+  };
+  sock.on("newListener", onListener);
 }
 
 export const tcpDial: Dialer = (address, port) =>
@@ -457,24 +477,209 @@ function policyAgent(connect: (host: string, port: number) => Promise<Duplex>): 
     callback: (err: Error | null, socket?: Duplex) => void,
   ) => {
     connect(options.host ?? "", Number(options.port)).then(
-      (socket) => {
-        // A tunnel comes back paused (Reader.release), with any early bytes unshifted. The HTTP client
-        // only adds a "data" listener, which does not resume an explicitly paused stream.
-        if (socket.isPaused()) {
-          const onListener = (event: string | symbol) => {
-            if (event !== "data") return;
-            socket.off("newListener", onListener);
-            process.nextTick(() => socket.resume());
-          };
-          socket.on("newListener", onListener);
-        }
-        callback(null, socket);
-      },
+      (socket) => callback(null, socket),
       (err: Error) => callback(err),
     );
     return undefined;
   };
   return agent;
+}
+
+// ----- DNS over HTTPS through the upstream -----
+/** A DNS-over-HTTPS server, reached by IP address so that finding it needs no DNS. */
+export type DohServer = { address: string; port: number; servername: string; path: string; tls?: boolean };
+export const DEFAULT_DOH_SERVERS: readonly DohServer[] = [
+  { address: "1.1.1.1", port: 443, servername: "cloudflare-dns.com", path: "/dns-query" },
+  { address: "8.8.8.8", port: 443, servername: "dns.google", path: "/dns-query" },
+];
+const DOH_TIMEOUT_MS = 10_000;
+const DOH_MIN_TTL_S = 30;
+const DOH_MAX_TTL_S = 300;
+
+/** RFC 1035 query for one name (A = 1, AAAA = 28), id 0 as RFC 8484 recommends. */
+export function encodeDnsQuery(name: string, type: 1 | 28): Buffer {
+  const parts = [Buffer.from([0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0])];
+  for (const label of bareHost(name).split(".")) {
+    const b = Buffer.from(label, "latin1");
+    if (!b.length || b.length > 63 || /[^\x21-\x7e]/.test(label)) throw new Error(`invalid host name ${name}`);
+    parts.push(Buffer.from([b.length]), b);
+  }
+  parts.push(Buffer.from([0, type >> 8, type & 255, 0, 1]));
+  const out = Buffer.concat(parts);
+  if (out.length > 12 + 255 + 4) throw new Error(`host name too long: ${name}`);
+  return out;
+}
+
+/** The response code and the A/AAAA addresses (with the lowest TTL) in a DNS answer. */
+export function decodeDnsAnswer(buf: Buffer): { rcode: number; addresses: string[]; ttl: number } {
+  const need = (o: number, n: number) => {
+    if (o + n > buf.length) throw new Error("truncated DNS answer");
+  };
+  const skipName = (start: number): number => {
+    let o = start;
+    for (let i = 0; i < 128; i++) {
+      need(o, 1);
+      const len = buf[o];
+      if (len === 0) return o + 1;
+      if ((len & 0xc0) === 0xc0) return need(o, 2), o + 2;
+      if (len & 0xc0) throw new Error("invalid DNS label");
+      o += len + 1;
+    }
+    throw new Error("invalid DNS name");
+  };
+  need(0, 12);
+  const rcode = buf[3] & 0x0f;
+  let o = 12;
+  for (let i = buf.readUInt16BE(4); i > 0; i--) o = skipName(o) + 4;
+  const addresses: string[] = [];
+  let ttl = Infinity;
+  for (let i = buf.readUInt16BE(6); i > 0; i--) {
+    o = skipName(o);
+    need(o, 10);
+    const type = buf.readUInt16BE(o);
+    const cls = buf.readUInt16BE(o + 2);
+    const recordTtl = buf.readUInt32BE(o + 4);
+    const len = buf.readUInt16BE(o + 8);
+    o += 10;
+    need(o, len);
+    if (cls === 1 && type === 1 && len === 4) addresses.push([...buf.subarray(o, o + 4)].join("."));
+    else if (cls === 1 && type === 28 && len === 16) {
+      const groups: string[] = [];
+      for (let k = 0; k < 16; k += 2) groups.push(buf.readUInt16BE(o + k).toString(16));
+      addresses.push(groups.join(":"));
+    } else {
+      o += len;
+      continue;
+    }
+    ttl = Math.min(ttl, recordTtl);
+    o += len;
+  }
+  return { rcode, addresses, ttl: Number.isFinite(ttl) ? ttl : 0 };
+}
+
+/** A resolver failure worth showing to the agent (not just "does not exist"). */
+export class ResolverError extends Error {}
+
+type DohClient = { resolve: Resolver; close(): void };
+
+/**
+ * Resolver that asks DoH servers over HTTP/2 connections opened by `open` (tunnels through the
+ * upstream), so the gateway's own DNS servers never see the names. Servers are tried in order; a
+ * name that does not exist resolves to no addresses. Answers are cached for their TTL (30 s to 5 min).
+ */
+function dohClient(servers: readonly DohServer[], open: (address: string, port: number) => Promise<Duplex>): DohClient {
+  const sessions = new Map<DohServer, Promise<ClientHttp2Session>>();
+  const cache = new Map<string, { until: number; addresses: Promise<string[]> }>();
+  let closed = false;
+
+  function session(server: DohServer): Promise<ClientHttp2Session> {
+    const existing = sessions.get(server);
+    if (existing) return existing;
+    const created = (async () => {
+      const raw = await open(server.address, server.port);
+      let sock: Duplex = raw;
+      if (server.tls !== false) {
+        sock = await new Promise<Duplex>((resolve, reject) => {
+          const tls = tlsConnect({ socket: raw, servername: server.servername, ALPNProtocols: ["h2"] });
+          tls.once("secureConnect", () => resolve(tls));
+          tls.once("error", (err) => {
+            raw.destroy();
+            reject(err);
+          });
+        });
+      }
+      const h2 = http2Connect(`${server.tls === false ? "http" : "https"}://${server.servername}`, {
+        createConnection: () => sock as unknown as Socket,
+      });
+      const forget = () => {
+        if (sessions.get(server) === created) sessions.delete(server);
+        h2.destroy();
+      };
+      h2.on("error", forget);
+      h2.on("goaway", forget);
+      h2.on("close", forget);
+      h2.setTimeout(60_000, forget);
+      return h2;
+    })();
+    sessions.set(server, created);
+    created.catch(() => {
+      if (sessions.get(server) === created) sessions.delete(server);
+    });
+    return created;
+  }
+
+  async function query(server: DohServer, name: string, type: 1 | 28) {
+    const body = encodeDnsQuery(name, type);
+    const h2 = await withTimeout(session(server), DOH_TIMEOUT_MS, `connection to DNS server ${server.servername}`, () => {});
+    const req = h2.request({
+      ":method": "POST",
+      ":path": server.path,
+      "content-type": "application/dns-message",
+      accept: "application/dns-message",
+      "content-length": body.length,
+    });
+    const answer = new Promise<ReturnType<typeof decodeDnsAnswer>>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let status = 0;
+      req.on("response", (headers) => (status = Number(headers[":status"])));
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (status !== 200) return reject(new Error(`DNS server ${server.servername} answered HTTP ${status}`));
+        try {
+          resolve(decodeDnsAnswer(Buffer.concat(chunks)));
+        } catch (err) {
+          reject(err);
+        }
+      });
+      req.on("error", reject);
+    });
+    req.end(body);
+    return await withTimeout(answer, DOH_TIMEOUT_MS, `DNS query to ${server.servername}`, () => req.close());
+  }
+
+  async function lookupUncached(host: string): Promise<{ addresses: string[]; ttl: number }> {
+    let last: unknown;
+    for (const server of servers) {
+      try {
+        const [a, aaaa] = await Promise.all([query(server, host, 1), query(server, host, 28).catch(() => null)]);
+        if (a.rcode !== 0 && a.rcode !== 3) throw new Error(`DNS server ${server.servername} answered rcode ${a.rcode}`);
+        const v6 = aaaa && aaaa.rcode === 0 ? aaaa : null;
+        const ttls = [a, v6].filter((r) => r && r.addresses.length).map((r) => r!.ttl);
+        return { addresses: [...a.addresses, ...(v6?.addresses ?? [])], ttl: ttls.length ? Math.min(...ttls) : DOH_MIN_TTL_S };
+      } catch (err) {
+        last = err;
+      }
+    }
+    if (last instanceof BlockedDestination) throw last;
+    throw new ResolverError(`DNS-over-HTTPS through the proxy failed: ${(last as Error)?.message ?? "no answer"}`);
+  }
+
+  const resolve: Resolver = (name) => {
+    const host = bareHost(name);
+    const hit = cache.get(host);
+    if (hit && Date.now() < hit.until) return hit.addresses;
+    const entry = { until: Date.now() + DOH_MIN_TTL_S * 1000, addresses: Promise.resolve([] as string[]) };
+    entry.addresses = lookupUncached(host).then(({ addresses, ttl }) => {
+      entry.until = Date.now() + Math.min(Math.max(ttl, DOH_MIN_TTL_S), DOH_MAX_TTL_S) * 1000;
+      return addresses;
+    });
+    cache.set(host, entry);
+    if (cache.size > 1000) cache.delete(cache.keys().next().value!);
+    entry.addresses.catch(() => {
+      if (cache.get(host) === entry) cache.delete(host);
+    });
+    return closed ? Promise.reject(new Error("egress proxy closed")) : entry.addresses;
+  };
+
+  return {
+    resolve,
+    close() {
+      closed = true;
+      for (const s of sessions.values()) s.then((h2) => h2.destroy(), () => {});
+      sessions.clear();
+      cache.clear();
+    },
+  };
 }
 
 // ----- the proxy -----
@@ -491,12 +696,21 @@ export class BlockedDestination extends Error {
 export type EgressOptions = {
   net: NetSettings;
   upstream?: UpstreamProxy;
+  /** The gateway's resolver: for the upstream's own address and destinations that do not use the upstream. */
   resolver?: Resolver;
+  /** DoH servers reached through the upstream (default Cloudflare, then Google). */
+  dohServers?: readonly DohServer[];
   dial?: Dialer;
   /** Called for every refused destination (for error reporting; enforcement does not depend on it). */
   onBlock?: (block: { host: string; port: number; reason: string }) => void;
 };
-export type EgressProxy = { url: string; port: number; close(): Promise<void> };
+export type EgressProxy = {
+  url: string;
+  port: number;
+  /** Why this URL may not be loaded (same rule and resolver as the proxy), or null. */
+  checkUrl(raw: string): Promise<string | null>;
+  close(): Promise<void>;
+};
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -573,6 +787,14 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
     throw new BlockedDestination(host, port, reason);
   };
 
+  /** DoH through the upstream for names whose connections go through it; the gateway's resolver otherwise. */
+  const doh =
+    upstream && net.dnsOverProxy !== false
+      ? dohClient(opts.dohServers ?? DEFAULT_DOH_SERVERS, (address, port) => tunnel(upstream, address, port))
+      : undefined;
+  const resolverFor = (host: string, port: number): Resolver =>
+    doh && !bypassesUpstream(upstream!.bypass, host, port) ? doh.resolve : resolver;
+
   /** Connected socket to the upstream proxy itself. */
   async function dialUpstream(up: UpstreamProxy): Promise<Duplex> {
     const d = await checkDestination(up.host, up.port, up.untrusted ? net : OPEN_NET, resolver);
@@ -632,7 +854,7 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
    * upstream to a checked address. Only an upstream listed in remoteDnsProxies gets the name itself.
    */
   async function open(host: string, port: number): Promise<Duplex> {
-    const d = await checkDestination(host, port, net, resolver);
+    const d = await checkDestination(host, port, net, resolverFor(host, port));
     if (!d.ok) return block(host, port, d.reason);
     if (!upstream || bypassesUpstream(upstream.bypass, host, port)) return own(await dialChecked(d.addresses, port, dial));
     if (remoteDns) return await tunnel(upstream, host, port);
@@ -737,7 +959,7 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
     // connection to host:port opened by open(), which applies the policy and tunnels to a checked address.
     const viaUpstream = !!upstreamAgent && !bypassesUpstream(upstream!.bypass, host, port);
     if (viaUpstream) {
-      const d = await checkDestination(host, port, net, resolver);
+      const d = await checkDestination(host, port, net, resolverFor(host, port));
       if (!d.ok) {
         try {
           block(host, port, d.reason);
@@ -795,8 +1017,21 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
   return {
     url: `http://127.0.0.1:${port}`,
     port,
+    async checkUrl(raw: string) {
+      let u: URL;
+      try {
+        u = new URL(raw);
+      } catch {
+        return "not a valid URL";
+      }
+      if (u.protocol !== "http:" && u.protocol !== "https:") return `${u.protocol} URLs are not allowed`;
+      const p = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+      const d = await checkDestination(u.hostname, p, net, resolverFor(u.hostname, p));
+      return d.ok ? null : d.reason;
+    },
     close: () =>
       new Promise<void>((resolve) => {
+        doh?.close();
         directAgent.destroy();
         upstreamAgent?.destroy();
         for (const s of sockets) s.destroy();

@@ -49,6 +49,9 @@ const configSchema = Type.Object({
     allowedPrivateHosts: Type.Optional(Type.Array(Type.String(), {
         description: "Hosts on local or private networks agents may reach, as 'host' or 'host:port' (e.g. 'localhost:5173').",
     })),
+    dnsOverProxy: Type.Optional(Type.Boolean({
+        description: "Resolve names for browsers that use an upstream proxy with DNS-over-HTTPS (Cloudflare 1.1.1.1, then Google 8.8.8.8) through that proxy, so lookups leave from the proxy's exit (default true). false uses the gateway's own DNS servers, which sites can see in DNS leak tests.",
+    })),
     remoteDnsProxies: Type.Optional(Type.Array(Type.String(), {
         description: "Upstream proxies, as 'host' or 'host:port' of the proxy server, that receive destination hostnames and resolve " +
             "them at their exit (geo-matched CDN answers). Other upstreams only get addresses the plugin resolved and " +
@@ -96,13 +99,16 @@ export function netSettingsFrom(config) {
         allowPrivate: config?.allowPrivateNetwork === true,
         allowHosts: (config?.allowedPrivateHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
         remoteDnsProxies: (config?.remoteDnsProxies ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
+        dnsOverProxy: config?.dnsOverProxy !== false,
     };
 }
 /**
  * Map a model-supplied URL to what Chrome may load: http(s) to allowed addresses as-is, a file:// URL
  * inside the agent's workspace via the virtual workspace origin, or about:blank. Anything else is refused.
  */
-export async function resolveNavigationTarget(raw, workspaceRoot, net) {
+export async function resolveNavigationTarget(raw, workspaceRoot, net, 
+/** The session's own check (its egress proxy's resolver); defaults to the gateway's resolver. */
+checkUrl = (url) => checkRemoteUrl(url, net)) {
     const url = raw.trim();
     if (url === "about:blank")
         return url;
@@ -133,7 +139,7 @@ export async function resolveNavigationTarget(raw, workspaceRoot, net) {
     }
     if (u.origin === WORKSPACE_ORIGIN)
         return u.href;
-    const reason = await checkRemoteUrl(u.href, net);
+    const reason = await checkUrl(u.href);
     if (reason)
         throw new Error(`blocked ${u.href}: ${reason}${NETWORK_HINT}`);
     return u.href;
@@ -226,8 +232,13 @@ export function checkChromeArgs(args) {
 }
 const sessions = new Map(); // keyed by profile name
 const launching = new Map(); // in-flight launches, so parallel calls share one
-/** Chrome resolves no names itself; the egress proxy resolves and checks every destination. */
-const EGRESS_CHROME_ARGS = ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"];
+/**
+ * Chrome resolves no names itself; the egress proxy resolves and checks every destination. Without the
+ * resolver rule, Chrome 159 still looks up proxied hosts with the system resolver (net-log), leaking the
+ * gateway's DNS servers. --test-type hides the "unsupported command-line flag" bar that the rule
+ * triggers; that bar takes 56 px from the page, which pages can measure (outerHeight - innerHeight).
+ */
+const EGRESS_CHROME_ARGS = ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--test-type"];
 /**
  * WebRTC sends STUN over UDP straight from Chrome, past any proxy (to any address, and revealing the
  * host's real IP). The profile preference below limits WebRTC to proxied TCP, so it goes through the
@@ -756,7 +767,7 @@ const toolDefs = [
         network: true,
         run: async ({ url, waitUntil, timeoutMs }, { ref, signal }) => {
             const { page, sess } = await abortable(signal, activePage(ref));
-            const target = await resolveNavigationTarget(url, sess.workspaceRoot, sess.net);
+            const target = await resolveNavigationTarget(url, sess.workspaceRoot, sess.net, (u) => sess.egress.checkUrl(u));
             const started = Date.now();
             let resp;
             try {

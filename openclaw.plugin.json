@@ -2,7 +2,7 @@
   "id": "patchright-stealth",
   "name": "Patchright Stealth Browser",
   "description": "Interactive stealth browser via Patchright (real Chrome, persistent profile, isolated per agent). Use for bot-detected sites (DataDome/Cloudflare/Akamai). Separate from OpenClaw's native browser tool.",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -46,6 +46,10 @@
           "type": "string"
         },
         "description": "Hosts on local or private networks agents may reach, as 'host' or 'host:port' (e.g. 'localhost:5173')."
+      },
+      "dnsOverProxy": {
+        "type": "boolean",
+        "description": "Resolve names for browsers that use an upstream proxy with DNS-over-HTTPS (Cloudflare 1.1.1.1, then Google 8.8.8.8) through that proxy, so lookups leave from the proxy's exit (default true). false uses the gateway's own DNS servers, which sites can see in DNS leak tests."
       },
       "remoteDnsProxies": {
         "type": "array",

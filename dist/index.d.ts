@@ -9,6 +9,7 @@ declare const configSchema: Type.TObject<{
     }>>>;
     allowPrivateNetwork: Type.TOptional<Type.TBoolean>;
     allowedPrivateHosts: Type.TOptional<Type.TArray<Type.TString>>;
+    dnsOverProxy: Type.TOptional<Type.TBoolean>;
     remoteDnsProxies: Type.TOptional<Type.TArray<Type.TString>>;
 }>;
 type PluginConfig = Static<typeof configSchema>;
@@ -33,7 +34,9 @@ export declare function netSettingsFrom(config: PluginConfig | undefined): NetSe
  * Map a model-supplied URL to what Chrome may load: http(s) to allowed addresses as-is, a file:// URL
  * inside the agent's workspace via the virtual workspace origin, or about:blank. Anything else is refused.
  */
-export declare function resolveNavigationTarget(raw: string, workspaceRoot: string | undefined, net: NetSettings): Promise<string>;
+export declare function resolveNavigationTarget(raw: string, workspaceRoot: string | undefined, net: NetSettings, 
+/** The session's own check (its egress proxy's resolver); defaults to the gateway's resolver. */
+checkUrl?: (url: string) => Promise<string | null>): Promise<string>;
 /** Resolve a workspace-origin URL to a regular file inside the workspace (symlinks resolved), or null. */
 export declare function workspaceFileFor(url: string, workspaceRoot: string | undefined): Promise<string | null>;
 export declare const ALLOWED_CHROME_ARGS: string[];

@@ -83,7 +83,13 @@ WebSockets, preconnects and service-worker requests.
   WebRTC then only uses TCP relays through the egress proxy. This also stops WebRTC from revealing
   the host's real IP address when a session uses a proxy.
 - **DNS:** Chrome is started with `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, so it
-  resolves no names itself.
+  resolves no names itself (without it, Chrome still looks up proxied hosts with the system resolver).
+  `--test-type` hides the "unsupported command-line flag" bar that this flag would show, which would
+  otherwise take 56 px from the page. Without an upstream proxy the egress proxy uses the gateway's
+  resolver. With one, it resolves with DNS-over-HTTPS (Cloudflare `1.1.1.1`, then Google `8.8.8.8`,
+  both reached by IP) through the same upstream, so DNS leak tests see a resolver near the proxy's
+  exit, never the gateway's own DNS servers. Set `"dnsOverProxy": false` to use the gateway's resolver
+  instead (for upstreams that block those servers).
 - **Workspace files:** `stealth_navigate { url: "file:///…/workspace/card.html" }` works when the file
   (after resolving symlinks) is inside the agent's workspace. Chrome never opens `file://` itself:
   the plugin serves the workspace from the virtual origin `http://workspace.patchright.invalid/`, so
@@ -150,9 +156,9 @@ plain `http://` pages.
 
 ### Proxy-side DNS
 
-By default the gateway resolves every destination, and CDNs answer for the gateway's location, not the
-proxy exit's. The page still sees the exit's IP, but the edge server can be farther away. To let a
-trusted upstream resolve names at its exit, list its server address:
+By default the egress proxy resolves every destination itself (with DNS-over-HTTPS through the
+upstream, so CDN answers already match the exit's region) and sends the upstream only IP addresses.
+For an upstream that refuses IP targets, list its server address to send it hostnames instead:
 
 ```json
 "plugins": { "entries": { "patchright-stealth": { "enabled": true, "config": {
@@ -164,7 +170,9 @@ Entries match the upstream's `host` or `host:port` as written in its `server` UR
 profiles and inline proxies. A listed upstream gets the hostname after the gateway's own check, so a
 name that resolves to a private address here is still refused, but the upstream's own answer is not
 checked. List only upstreams whose network holds nothing you need to protect, such as a commercial
-residential proxy.
+residential proxy. The upstream's own lookups then show up in DNS leak tests too, and some providers
+resolve in their own data centre rather than at the exit, so a listed upstream can make DNS look less
+consistent with the exit IP, not more.
 
 ## Limits
 
@@ -172,6 +180,13 @@ residential proxy.
 - Page-derived results (`navigate`, `content`, `evaluate`, `cookies_get`, `status`) are marked as network
   content, like the native browser tool, so the host treats them as untrusted.
 - Every tool declares an `outputSchema`, so Code Mode and Tool Search know result shapes up front.
+
+## Upgrading from 0.4.5
+
+0.4.6 resolves names for proxied browsers with DNS-over-HTTPS through the upstream, so sites no
+longer see the gateway's DNS servers next to the proxy's IP, and hides the "unsupported command-line
+flag" bar. Navigation pre-checks use the same resolver. If your upstream blocks `1.1.1.1` and
+`8.8.8.8`, names fail with "DNS-over-HTTPS through the proxy failed"; set `"dnsOverProxy": false`.
 
 ## Upgrading from 0.4.4
 

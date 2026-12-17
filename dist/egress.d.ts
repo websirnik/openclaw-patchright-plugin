@@ -4,6 +4,8 @@ export type NetSettings = {
     allowHosts: readonly string[];
     /** Upstream proxies ("host" or "host:port") that may resolve destination names themselves. */
     remoteDnsProxies?: readonly string[];
+    /** Resolve names for proxied connections with DNS-over-HTTPS through the upstream (default true). */
+    dnsOverProxy?: boolean;
 };
 export type Resolver = (host: string) => Promise<string[]>;
 export type Dialer = (address: string, port: number) => Promise<Socket>;
@@ -58,6 +60,26 @@ export declare function parseUpstream(p: {
 /** Chrome-style bypass rules, the common subset: exact host, `*.suffix` / `.suffix`, `*`, optional `:port`, `<local>`. */
 export declare function bypassesUpstream(rules: readonly string[], host: string, port: number): boolean;
 export declare const tcpDial: Dialer;
+/** A DNS-over-HTTPS server, reached by IP address so that finding it needs no DNS. */
+export type DohServer = {
+    address: string;
+    port: number;
+    servername: string;
+    path: string;
+    tls?: boolean;
+};
+export declare const DEFAULT_DOH_SERVERS: readonly DohServer[];
+/** RFC 1035 query for one name (A = 1, AAAA = 28), id 0 as RFC 8484 recommends. */
+export declare function encodeDnsQuery(name: string, type: 1 | 28): Buffer;
+/** The response code and the A/AAAA addresses (with the lowest TTL) in a DNS answer. */
+export declare function decodeDnsAnswer(buf: Buffer): {
+    rcode: number;
+    addresses: string[];
+    ttl: number;
+};
+/** A resolver failure worth showing to the agent (not just "does not exist"). */
+export declare class ResolverError extends Error {
+}
 export declare class BlockedDestination extends Error {
     readonly host: string;
     readonly port: number;
@@ -67,7 +89,10 @@ export declare class BlockedDestination extends Error {
 export type EgressOptions = {
     net: NetSettings;
     upstream?: UpstreamProxy;
+    /** The gateway's resolver: for the upstream's own address and destinations that do not use the upstream. */
     resolver?: Resolver;
+    /** DoH servers reached through the upstream (default Cloudflare, then Google). */
+    dohServers?: readonly DohServer[];
     dial?: Dialer;
     /** Called for every refused destination (for error reporting; enforcement does not depend on it). */
     onBlock?: (block: {
@@ -79,6 +104,8 @@ export type EgressOptions = {
 export type EgressProxy = {
     url: string;
     port: number;
+    /** Why this URL may not be loaded (same rule and resolver as the proxy), or null. */
+    checkUrl(raw: string): Promise<string | null>;
     close(): Promise<void>;
 };
 /** Start a loopback-only proxy that enforces `net` on every connection Chrome makes. */
