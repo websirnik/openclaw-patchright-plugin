@@ -2,6 +2,8 @@ import { type Socket } from "node:net";
 export type NetSettings = {
     allowPrivate: boolean;
     allowHosts: readonly string[];
+    /** Upstream proxies ("host" or "host:port") that may resolve destination names themselves. */
+    remoteDnsProxies?: readonly string[];
 };
 export type Resolver = (host: string) => Promise<string[]>;
 export type Dialer = (address: string, port: number) => Promise<Socket>;
@@ -14,6 +16,8 @@ export declare function isBlockedAddress(address: string): boolean;
 export declare const systemResolver: Resolver;
 /** "host:port", with IPv6 in brackets. */
 export declare function authority(host: string, port: number): string;
+/** Does a config list of "host" / "host:port" entries (IPv6 in brackets) name host:port? */
+export declare function hostListed(list: readonly string[] | undefined, host: string, port: number): boolean;
 export type Destination = {
     ok: true;
     addresses: string[];

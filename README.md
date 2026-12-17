@@ -93,10 +93,12 @@ WebSockets, preconnects and service-worker requests.
   `--hide-scrollbars`, `--mute-audio`, `--force-dark-mode` and `--disable-notifications`, so a model
   cannot change the proxy or the resolver rules.
 - **Upstream proxies** (`stealth_open { proxy | proxyProfile }`) sit behind the egress proxy: the
-  destination is checked first, then the connection is tunnelled through the upstream by host name,
-  so the upstream resolves it as usual (for geo-targeting). Final resolution then happens at the
-  upstream; a proxy that runs on your own network must enforce its own address rules. An inline
-  proxy must itself be a public address unless the operator allowed it, on every connection.
+  destination is resolved and checked first, then the connection is tunnelled through the upstream
+  to the checked IP address (IPv4 first; the next address is tried only if the upstream refuses one).
+  The upstream never resolves a name, so it cannot be steered to a private address by its own DNS.
+  Plain `http://` goes through the same tunnel (`CONNECT ip:80`). An operator can let specific
+  upstreams resolve names themselves with `remoteDnsProxies` (see below). An inline proxy must itself
+  be a public address unless the operator allowed it, on every connection.
 
 An operator can open specific local services, or the whole private network, in the plugin config
 (see below). The rules apply to Chrome's network traffic; they do not sandbox Chrome itself, which
@@ -143,6 +145,26 @@ Supported upstream schemes are `http://`, `https://` and `socks5://` (`socks5h:/
 username and password. The upstream's credentials stay in the gateway; Chrome only talks to the
 egress proxy. `bypass` (comma-separated `host`, `*.domain`, `.domain`, `host:port` or `<local>`) sends
 matching destinations direct instead of through the upstream, still under the address rules.
+Upstreams must accept IP targets in `CONNECT` (or SOCKS5 address requests), including port 80 for
+plain `http://` pages.
+
+### Proxy-side DNS
+
+By default the gateway resolves every destination, and CDNs answer for the gateway's location, not the
+proxy exit's. The page still sees the exit's IP, but the edge server can be farther away. To let a
+trusted upstream resolve names at its exit, list its server address:
+
+```json
+"plugins": { "entries": { "patchright-stealth": { "enabled": true, "config": {
+  "remoteDnsProxies": ["proxy.example:8000", "127.0.0.1:8899"]
+} } } }
+```
+
+Entries match the upstream's `host` or `host:port` as written in its `server` URL, for both proxy
+profiles and inline proxies. A listed upstream gets the hostname after the gateway's own check, so a
+name that resolves to a private address here is still refused, but the upstream's own answer is not
+checked. List only upstreams whose network holds nothing you need to protect, such as a commercial
+residential proxy.
 
 ## Limits
 
@@ -150,6 +172,13 @@ matching destinations direct instead of through the upstream, still under the ad
 - Page-derived results (`navigate`, `content`, `evaluate`, `cookies_get`, `status`) are marked as network
   content, like the native browser tool, so the host treats them as untrusted.
 - Every tool declares an `outputSchema`, so Code Mode and Tool Search know result shapes up front.
+
+## Upgrading from 0.4.4
+
+0.4.5 tunnels through upstream proxies to the checked IP address instead of the hostname, and sends
+plain `http://` through the same tunnel instead of an absolute-form request. If an upstream refuses IP
+targets or `CONNECT` to port 80, or you want DNS answers that match the exit's location, add it to
+`remoteDnsProxies`. Plain `http://` through a SOCKS5 upstream, which stalled in 0.4.4, works again.
 
 ## Upgrading from 0.4.3
 

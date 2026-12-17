@@ -2,7 +2,7 @@
   "id": "patchright-stealth",
   "name": "Patchright Stealth Browser",
   "description": "Interactive stealth browser via Patchright (real Chrome, persistent profile, isolated per agent). Use for bot-detected sites (DataDome/Cloudflare/Akamai). Separate from OpenClaw's native browser tool.",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -46,6 +46,13 @@
           "type": "string"
         },
         "description": "Hosts on local or private networks agents may reach, as 'host' or 'host:port' (e.g. 'localhost:5173')."
+      },
+      "remoteDnsProxies": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Upstream proxies, as 'host' or 'host:port' of the proxy server, that receive destination hostnames and resolve them at their exit (geo-matched CDN answers). Other upstreams only get addresses the plugin resolved and checked. A listed proxy's own DNS is not checked, so list only proxies whose network you trust."
       }
     },
     "additionalProperties": false

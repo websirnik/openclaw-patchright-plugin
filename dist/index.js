@@ -49,6 +49,11 @@ const configSchema = Type.Object({
     allowedPrivateHosts: Type.Optional(Type.Array(Type.String(), {
         description: "Hosts on local or private networks agents may reach, as 'host' or 'host:port' (e.g. 'localhost:5173').",
     })),
+    remoteDnsProxies: Type.Optional(Type.Array(Type.String(), {
+        description: "Upstream proxies, as 'host' or 'host:port' of the proxy server, that receive destination hostnames and resolve " +
+            "them at their exit (geo-matched CDN answers). Other upstreams only get addresses the plugin resolved and " +
+            "checked. A listed proxy's own DNS is not checked, so list only proxies whose network you trust.",
+    })),
 }, { additionalProperties: false });
 /** Make an id safe to use inside a directory name. */
 function safeId(value, fallback) {
@@ -90,6 +95,7 @@ export function netSettingsFrom(config) {
     return {
         allowPrivate: config?.allowPrivateNetwork === true,
         allowHosts: (config?.allowedPrivateHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
+        remoteDnsProxies: (config?.remoteDnsProxies ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
     };
 }
 /**

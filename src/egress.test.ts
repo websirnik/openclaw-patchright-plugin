@@ -236,30 +236,87 @@ describe("egress proxy", () => {
     expect(echo.connections()).toBe(0);
   });
 
-  it("checks the destination, then tunnels through an HTTP upstream proxy by name", async () => {
+  /** HTTP CONNECT upstream that records targets and pipes every accepted tunnel to localPort. */
+  async function connectUpstream(localPort: number, refuse: (target: string) => string | null = () => null) {
     const seen: Array<{ target?: string; auth?: string }> = [];
-    const echo = await echoServer();
-    const upstreamServer = createHttpServer();
-    upstreamServer.on("connect", (req, socket: Socket) => {
+    const server = createHttpServer();
+    server.on("connect", (req, socket: Socket) => {
       seen.push({ target: req.url, auth: req.headers["proxy-authorization"] });
+      socket.on("error", () => {});
+      const status = refuse(req.url ?? "");
+      if (status) {
+        socket.end(`HTTP/1.1 ${status}\r\nContent-Length: 0\r\n\r\n`);
+        return;
+      }
       const remote = new Socket();
-      remote.connect(echo.port, "127.0.0.1", () => {
+      remote.connect(localPort, "127.0.0.1", () => {
         socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         socket.pipe(remote).pipe(socket);
       });
-      socket.on("error", () => remote.destroy());
+      socket.on("close", () => remote.destroy());
     });
-    const upPort = await listen(upstreamServer);
-    const upstream = parseUpstream({ server: `http://127.0.0.1:${upPort}`, username: "country-US", password: "x" }, false);
+    return { seen, port: await listen(server) };
+  }
+
+  it("checks the destination, then tunnels through an HTTP upstream to the checked address", async () => {
+    const echo = await echoServer();
+    const up = await connectUpstream(echo.port);
+    const upstream = parseUpstream({ server: `http://127.0.0.1:${up.port}`, username: "country-US", password: "x" }, false);
     const p = await proxy({ net: closedNet, upstream, resolver: async () => [PUBLIC_IP] });
     const r = await connectVia(p, "shop.test:443");
     expect(r.status).toBe(200);
     expect(await roundTrip(r.socket, "via upstream")).toBe("via upstream");
     expect((await connectVia(p, "192.168.1.1:443")).status).toBe(403);
-    expect(seen).toEqual([{ target: "shop.test:443", auth: `Basic ${Buffer.from("country-US:x").toString("base64")}` }]);
+    expect(up.seen).toEqual([{ target: `${PUBLIC_IP}:443`, auth: `Basic ${Buffer.from("country-US:x").toString("base64")}` }]);
   });
 
-  it("forwards plain http:// through an HTTP upstream with its credentials", async () => {
+  it("tries the next checked address, IPv4 first, only when the upstream refuses one", async () => {
+    const echo = await echoServer();
+    const up = await connectUpstream(echo.port, (t) => (t === "93.184.215.14:443" ? "502 Bad Gateway" : null));
+    const upstream = parseUpstream({ server: `http://127.0.0.1:${up.port}` }, false);
+    const resolver: Resolver = async () => ["2606:2800:21f:cb07:6820:80da:af6b:8b2c", "93.184.215.14", "93.184.215.15"];
+    const p = await proxy({ net: closedNet, upstream, resolver });
+    const r = await connectVia(p, "shop.test:443");
+    expect(r.status).toBe(200);
+    expect(up.seen.map((s) => s.target)).toEqual(["93.184.215.14:443", "93.184.215.15:443"]);
+
+    const denied = await connectUpstream(echo.port, () => "407 Proxy Authentication Required");
+    const p2 = await proxy({ net: closedNet, upstream: parseUpstream({ server: `127.0.0.1:${denied.port}` }, false), resolver });
+    const r2 = await connectVia(p2, "shop.test:443");
+    expect(r2.status).toBe(502);
+    expect(r2.blocked).toMatch(/rejected the credentials/);
+    expect(denied.seen).toHaveLength(1);
+  });
+
+  it("sends the hostname only to upstreams listed in remoteDnsProxies, after the local check", async () => {
+    const echo = await echoServer();
+    const up = await connectUpstream(echo.port);
+    const upstream = parseUpstream({ server: `http://127.0.0.1:${up.port}` }, true);
+    const net = { allowPrivate: false, allowHosts: [`127.0.0.1:${up.port}`], remoteDnsProxies: [`127.0.0.1:${up.port}`] };
+    const resolver: Resolver = async (h) => (h === "rebind.test" ? ["127.0.0.1"] : [PUBLIC_IP]);
+    const p = await proxy({ net, upstream, resolver });
+    const r = await connectVia(p, "shop.test:443");
+    expect(r.status).toBe(200);
+    expect((await connectVia(p, "rebind.test:443")).status).toBe(403);
+    expect(up.seen.map((s) => s.target)).toEqual(["shop.test:443"]);
+  });
+
+  it("tunnels plain http:// through an HTTP upstream to the checked address", async () => {
+    const seen: Array<{ url?: string; host?: string }> = [];
+    const origin = createHttpServer((req, res) => {
+      seen.push({ url: req.url, host: req.headers.host });
+      res.end("from origin");
+    });
+    const up = await connectUpstream(await listen(origin));
+    const upstream = parseUpstream({ server: `127.0.0.1:${up.port}`, username: "u", password: "p" }, false);
+    const p = await proxy({ net: closedNet, upstream, resolver: async () => [PUBLIC_IP] });
+    expect(await getVia(p, "http://shop.test/item?id=1")).toMatchObject({ status: 200, body: "from origin" });
+    expect((await getVia(p, "http://10.0.0.1/")).status).toBe(403);
+    expect(up.seen).toEqual([{ target: `${PUBLIC_IP}:80`, auth: `Basic ${Buffer.from("u:p").toString("base64")}` }]);
+    expect(seen).toEqual([{ url: "/item?id=1", host: "shop.test" }]);
+  });
+
+  it("forwards plain http:// to a remoteDnsProxies upstream in absolute form with its credentials", async () => {
     const seen: Array<{ url?: string; auth?: string }> = [];
     const upstreamServer = createHttpServer((req, res) => {
       seen.push({ url: req.url, auth: req.headers["proxy-authorization"] as string | undefined });
@@ -267,7 +324,7 @@ describe("egress proxy", () => {
     });
     const upPort = await listen(upstreamServer);
     const upstream = parseUpstream({ server: `127.0.0.1:${upPort}`, username: "u", password: "p" }, false);
-    const p = await proxy({ net: closedNet, upstream, resolver: async () => [PUBLIC_IP] });
+    const p = await proxy({ net: { ...closedNet, remoteDnsProxies: ["127.0.0.1"] }, upstream, resolver: async () => [PUBLIC_IP] });
     expect(await getVia(p, "http://shop.test/item?id=1")).toMatchObject({ status: 200, body: "from upstream" });
     expect((await getVia(p, "http://10.0.0.1/")).status).toBe(403);
     expect(seen).toEqual([{ url: "http://shop.test/item?id=1", auth: `Basic ${Buffer.from("u:p").toString("base64")}` }]);
@@ -283,7 +340,7 @@ describe("egress proxy", () => {
     expect(echo.connections()).toBe(0);
   });
 
-  it("tunnels through a SOCKS5 upstream with username and password", async () => {
+  it("tunnels through a SOCKS5 upstream with username and password, to the checked address by default", async () => {
     const echo = await echoServer();
     const seen: string[] = [];
     const socks = createTcpServer((s) => {
@@ -298,24 +355,29 @@ describe("egress proxy", () => {
           seen.push(`${user}:${pass}`);
           s.write(Buffer.from([1, 0]));
           s.once("data", (req: Buffer) => {
-            const len = req[4];
-            seen.push(`${req.subarray(5, 5 + len).toString()}:${req.readUInt16BE(5 + len)}`);
+            if (req[3] === 1) seen.push(`${[...req.subarray(4, 8)].join(".")}:${req.readUInt16BE(8)}`);
+            else seen.push(`${req.subarray(5, 5 + req[4]).toString()}:${req.readUInt16BE(5 + req[4])}`);
             const remote = new Socket();
             remote.connect(echo.port, "127.0.0.1", () => {
               s.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
               s.pipe(remote).pipe(s);
             });
+            s.on("close", () => remote.destroy());
           });
         });
       });
     });
     const socksPort = await listen(socks);
-    const upstream = parseUpstream({ server: `socks5://127.0.0.1:${socksPort}`, username: "user", password: "pw" }, false);
+    const upstream = parseUpstream({ server: `socks5h://127.0.0.1:${socksPort}`, username: "user", password: "pw" }, false);
     const p = await proxy({ net: closedNet, upstream, resolver: async () => [PUBLIC_IP] });
     const r = await connectVia(p, "shop.test:443");
     expect(r.status).toBe(200);
     expect(await roundTrip(r.socket, "socks")).toBe("socks");
-    expect(seen).toEqual(["user:pw", "shop.test:443"]);
+    expect(seen).toEqual(["user:pw", `${PUBLIC_IP}:443`]);
+
+    const remote = await proxy({ net: { ...closedNet, remoteDnsProxies: [`127.0.0.1:${socksPort}`] }, upstream, resolver: async () => [PUBLIC_IP] });
+    expect((await connectVia(remote, "shop.test:443")).status).toBe(200);
+    expect(seen.slice(2)).toEqual(["user:pw", "shop.test:443"]);
   });
 });
 

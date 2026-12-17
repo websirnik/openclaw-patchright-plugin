@@ -9,6 +9,7 @@ declare const configSchema: Type.TObject<{
     }>>>;
     allowPrivateNetwork: Type.TOptional<Type.TBoolean>;
     allowedPrivateHosts: Type.TOptional<Type.TArray<Type.TString>>;
+    remoteDnsProxies: Type.TOptional<Type.TArray<Type.TString>>;
 }>;
 type PluginConfig = Static<typeof configSchema>;
 type Owner = {

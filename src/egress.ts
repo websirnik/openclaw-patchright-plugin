@@ -7,7 +7,9 @@
  * address it checked, so a later DNS answer (rebinding) cannot move an approved connection. It
  * covers everything Chrome sends through a proxy: HTTP, HTTPS, WebSockets, redirects, preconnects
  * and service-worker traffic. When the session has its own upstream proxy (a residential proxy,
- * say), the policy is applied here first and the connection is then tunnelled through it.
+ * say), the policy is applied here first and the connection is then tunnelled through it to the
+ * checked address, so the upstream never resolves a name. Only upstreams the operator lists in
+ * remoteDnsProxies receive the hostname instead (for DNS answers that match the proxy's exit).
  */
 import { Agent, createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { BlockList, connect as netConnect, isIP, type Socket } from "node:net";
@@ -15,7 +17,12 @@ import { connect as tlsConnect } from "node:tls";
 import { lookup } from "node:dns/promises";
 import type { Duplex } from "node:stream";
 
-export type NetSettings = { allowPrivate: boolean; allowHosts: readonly string[] };
+export type NetSettings = {
+  allowPrivate: boolean;
+  allowHosts: readonly string[];
+  /** Upstream proxies ("host" or "host:port") that may resolve destination names themselves. */
+  remoteDnsProxies?: readonly string[];
+};
 export type Resolver = (host: string) => Promise<string[]>;
 export type Dialer = (address: string, port: number) => Promise<Socket>;
 
@@ -122,6 +129,14 @@ export function authority(host: string, port: number): string {
   return `${isIP(h.split("%")[0]) === 6 ? `[${h}]` : h}:${port}`;
 }
 
+/** Does a config list of "host" / "host:port" entries (IPv6 in brackets) name host:port? */
+export function hostListed(list: readonly string[] | undefined, host: string, port: number): boolean {
+  if (!list?.length) return false;
+  const bare = bareHost(host);
+  const key = isIP(bare.split("%")[0]) === 6 ? `[${bare}]` : bare;
+  return list.includes(key) || list.includes(`${key}:${port}`);
+}
+
 export type Destination = { ok: true; addresses: string[] } | { ok: false; reason: string };
 
 /**
@@ -136,8 +151,7 @@ export async function checkDestination(
 ): Promise<Destination> {
   const bare = bareHost(host);
   if (!bare) return { ok: false, reason: "no host" };
-  const key = isIP(bare.split("%")[0]) === 6 ? `[${bare}]` : bare;
-  const allowed = net.allowPrivate || net.allowHosts.includes(key) || net.allowHosts.includes(`${key}:${port}`);
+  const allowed = net.allowPrivate || hostListed(net.allowHosts, bare, port);
   if (!allowed && (bare === "localhost" || bare.endsWith(".localhost"))) {
     return { ok: false, reason: `${bare} is a loopback host` };
   }
@@ -370,6 +384,9 @@ function withTimeout<T>(work: Promise<T>, ms: number, what: string, onTimeout: (
   ]).finally(() => clearTimeout(timer));
 }
 
+/** The upstream proxy answered but would not open this tunnel (so another address may still work). */
+class UpstreamRefused extends Error {}
+
 function ipv6Bytes(address: string): Buffer {
   const g = ipv6Groups(address.split("%")[0]);
   if (!g) throw new Error(`invalid IPv6 address ${address}`);
@@ -386,7 +403,8 @@ async function httpConnectHandshake(sock: Duplex, up: UpstreamProxy, target: str
     sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}\r\n`);
     const head = await reader.readHead();
     const status = /^HTTP\/1\.[01] (\d{3})/.exec(head)?.[1];
-    if (status !== "200") throw new Error(`upstream proxy refused CONNECT ${target}: ${head.split("\r\n")[0]}`);
+    if (status === "407") throw new Error(`upstream proxy rejected the credentials: ${head.split("\r\n")[0]}`);
+    if (status !== "200") throw new UpstreamRefused(`upstream proxy refused CONNECT ${target}: ${head.split("\r\n")[0]}`);
   } finally {
     reader.release();
   }
@@ -421,7 +439,8 @@ async function socks5Handshake(sock: Duplex, up: UpstreamProxy, host: string, po
     }
     sock.write(Buffer.concat([Buffer.from([5, 1, 0]), address, Buffer.from([port >> 8, port & 255])]));
     const [v, reply, , type] = await reader.read(4);
-    if (v !== 5 || reply !== 0) throw new Error(`SOCKS5 proxy refused ${authority(host, port)} (code ${reply})`);
+    if (v !== 5) throw new Error("SOCKS5 proxy sent an invalid reply");
+    if (reply !== 0) throw new UpstreamRefused(`SOCKS5 proxy refused ${authority(host, port)} (code ${reply})`);
     const length = type === 1 ? 4 : type === 4 ? 16 : type === 3 ? (await reader.read(1))[0] : -1;
     if (length < 0) throw new Error("SOCKS5 proxy sent an invalid reply");
     await reader.read(length + 2);
@@ -438,7 +457,19 @@ function policyAgent(connect: (host: string, port: number) => Promise<Duplex>): 
     callback: (err: Error | null, socket?: Duplex) => void,
   ) => {
     connect(options.host ?? "", Number(options.port)).then(
-      (socket) => callback(null, socket),
+      (socket) => {
+        // A tunnel comes back paused (Reader.release), with any early bytes unshifted. The HTTP client
+        // only adds a "data" listener, which does not resume an explicitly paused stream.
+        if (socket.isPaused()) {
+          const onListener = (event: string | symbol) => {
+            if (event !== "data") return;
+            socket.off("newListener", onListener);
+            process.nextTick(() => socket.resume());
+          };
+          socket.on("newListener", onListener);
+        }
+        callback(null, socket);
+      },
       (err: Error) => callback(err),
     );
     return undefined;
@@ -526,6 +557,8 @@ function parseConnectTarget(raw: string): { host: string; port: number } | null 
 /** Start a loopback-only proxy that enforces `net` on every connection Chrome makes. */
 export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy> {
   const { net, upstream } = opts;
+  /** Does this upstream resolve destination names itself? Only when the operator listed it. */
+  const remoteDns = !!upstream && hostListed(net.remoteDnsProxies, upstream.host, upstream.port);
   const resolver = opts.resolver ?? systemResolver;
   const dial = opts.dial ?? tcpDial;
   const sockets = new Set<Duplex>();
@@ -561,16 +594,11 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
     });
   }
 
-  /** A byte stream to host:port that has passed the policy: direct to a checked address, or via the upstream. */
-  async function open(host: string, port: number): Promise<Duplex> {
-    const d = await checkDestination(host, port, net, resolver);
-    if (!d.ok) return block(host, port, d.reason);
-    if (!upstream || bypassesUpstream(upstream.bypass, host, port)) return own(await dialChecked(d.addresses, port, dial));
-    const sock = await dialUpstream(upstream);
+  /** A tunnel through the upstream to target (a checked address, or a checked name for remoteDns upstreams). */
+  async function tunnel(up: UpstreamProxy, target: string, port: number): Promise<Duplex> {
+    const sock = await dialUpstream(up);
     const work =
-      upstream.protocol === "socks5:"
-        ? socks5Handshake(sock, upstream, host, port)
-        : httpConnectHandshake(sock, upstream, authority(host, port));
+      up.protocol === "socks5:" ? socks5Handshake(sock, up, target, port) : httpConnectHandshake(sock, up, authority(target, port));
     try {
       await withTimeout(work, HANDSHAKE_TIMEOUT_MS, "upstream proxy handshake", () => sock.destroy());
     } catch (err) {
@@ -578,6 +606,37 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
       throw err;
     }
     return sock;
+  }
+
+  /**
+   * Tunnel to the first checked address the upstream accepts. IPv4 goes first: many residential
+   * exits have no IPv6 and refuse IPv6 targets. Only a refusal moves on to the next address; an
+   * unreachable upstream or a timeout fails at once.
+   */
+  async function tunnelChecked(up: UpstreamProxy, addresses: readonly string[], port: number): Promise<Duplex> {
+    const ordered = [...addresses.filter((a) => isIP(a) === 4), ...addresses.filter((a) => isIP(a) !== 4)];
+    let last: unknown;
+    for (const address of ordered.slice(0, 4)) {
+      try {
+        return await tunnel(up, address, port);
+      } catch (err) {
+        if (!(err instanceof UpstreamRefused)) throw err;
+        last = err;
+      }
+    }
+    throw last instanceof Error ? last : new Error(`could not connect to port ${port}`);
+  }
+
+  /**
+   * A byte stream to host:port that has passed the policy: direct to a checked address, or through the
+   * upstream to a checked address. Only an upstream listed in remoteDnsProxies gets the name itself.
+   */
+  async function open(host: string, port: number): Promise<Duplex> {
+    const d = await checkDestination(host, port, net, resolver);
+    if (!d.ok) return block(host, port, d.reason);
+    if (!upstream || bypassesUpstream(upstream.bypass, host, port)) return own(await dialChecked(d.addresses, port, dial));
+    if (remoteDns) return await tunnel(upstream, host, port);
+    return await tunnelChecked(upstream, d.addresses, port);
   }
 
   function refuse(socket: Duplex, err: unknown): void {
@@ -642,10 +701,11 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
 
   /**
    * Keep-alive pools for plain http:// requests. A pooled connection was checked when it was opened and
-   * stays bound to that address; it is only reused for the same host and port.
+   * stays bound to that address (direct or tunnelled); it is only reused for the same host and port.
+   * remoteDns HTTP(S) upstreams take absolute-form requests on their own pool instead.
    */
   const directAgent = policyAgent((host, port) => open(host, port));
-  const upstreamAgent = upstream ? policyAgent(() => dialUpstream(upstream)) : undefined;
+  const upstreamAgent = upstream && remoteDns && upstream.protocol !== "socks5:" ? policyAgent(() => dialUpstream(upstream)) : undefined;
 
   function sendError(res: ServerResponse, err: unknown): void {
     if (res.headersSent) {
@@ -673,9 +733,9 @@ export async function startEgressProxy(opts: EgressOptions): Promise<EgressProxy
     }
     const host = bareHost(u.hostname);
     const port = Number(u.port || 80);
-    // An HTTP(S) upstream takes absolute-form requests; everything else is a connection to host:port
-    // (direct, or tunnelled through a SOCKS5 upstream) opened by open(), which applies the policy.
-    const viaUpstream = !!upstreamAgent && upstream!.protocol !== "socks5:" && !bypassesUpstream(upstream!.bypass, host, port);
+    // A remoteDns HTTP(S) upstream takes absolute-form requests (checked here first); everything else is a
+    // connection to host:port opened by open(), which applies the policy and tunnels to a checked address.
+    const viaUpstream = !!upstreamAgent && !bypassesUpstream(upstream!.bypass, host, port);
     if (viaUpstream) {
       const d = await checkDestination(host, port, net, resolver);
       if (!d.ok) {
